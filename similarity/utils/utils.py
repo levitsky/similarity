@@ -173,6 +173,12 @@ def _normalize_peptide_input(
     if input_file is None or isinstance(input_file, (str, bytes, Path)):
         # backward compatibility: a bare string is treated as a file path
         return input_file
+    if (
+        isinstance(input_file, np.ndarray)
+        and input_file.ndim == 1
+        and input_file.dtype.kind == "S"
+    ):
+        return input_file
     if isinstance(input_file, Sequence):
         input_file = list(input_file)
     if not isinstance(input_file, (list, tuple, set, frozenset)):

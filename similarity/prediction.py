@@ -252,7 +252,7 @@ class MzIrtDataFrame(Fixture):
             df = pd.read_csv(fpath, sep="\t")
             fname = str(fpath)
         else:
-            df = fpath
+            df = fpath.reset_index(drop=True)
             fname = f"in-memory DataFrame with shape {df.shape}"
         required_columns = {"peptide_sequences", "precursor_charges", "irt", "m/z"}
         if experiment.config.model_ccs is not None:
