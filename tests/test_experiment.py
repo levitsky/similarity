@@ -463,6 +463,38 @@ class ExperimentTest(TestBase):
             )
         self.assertEqual(list(peptides_df.columns), list(peptides_file.columns))
 
+    def test_preloaded_peptide_table_with_gapped_index(self):
+        """Non-consecutive or non-integer labels must not break downstream indexing."""
+        source = pd.DataFrame(
+            {
+                "peptide_sequences": ["PEPTIDEK", "SAMPLER", "ACDEFGHIK"],
+                "precursor_charges": [2, 2, 2],
+                "irt": [10.0, 20.0, 30.0],
+                "m/z": [500.0, 600.0, 700.0],
+                "collision_energies": 30.0,
+            },
+            index=[0, 2, 5],  # as after row filtering
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            peptide_file = Path(tmpdir) / "peptides.tsv"
+            source.to_csv(peptide_file, index=False, sep="\t")
+
+            with Experiment(self.config, peptide_table=peptide_file) as exp_file:
+                scores_file = exp_file.score_array.copy()
+                peptides_file = exp_file.peptides.copy()
+            with Experiment(self.config, peptide_table=source) as exp_df:
+                scores_df = exp_df.score_array.copy()
+                peptides_df = exp_df.peptides.copy()
+
+        self.assertEqual(
+            peptides_df.index.tolist(), peptides_file.index.tolist()
+        )
+        self.assertEqual(
+            [s.decode("ascii") for s in peptides_df["peptide_sequences"]],
+            [s.decode("ascii") for s in peptides_file["peptide_sequences"]],
+        )
+        self._assert_score_arrays_equal(scores_df, scores_file)
+
     def test_preloaded_dual_input_matches_files(self):
         """DualInputExperiment with pre-loaded lists must match file inputs."""
         seq_1 = [
