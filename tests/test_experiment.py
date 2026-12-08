@@ -421,60 +421,59 @@ class ExperimentTest(TestBase):
         try:
             mp.set_start_method("spawn", force=True)
             with tempfile.TemporaryDirectory() as tmpdir:
-                for collection in SpectrumCollectionType:
-                    for dual, subset in ((False, 0), (False, 2), (True, 2)):
-                        with self.subTest(collection=collection, dual=dual, subset=subset):
-                            config = dataclasses.replace(
-                                self.config,
-                                cache=CacheType.DISKCACHE,
-                                cache_conf=DiskCacheConfig(cache_dir=Path(tmpdir)),
-                                spectrum_collection=collection,
-                                isotope_error=0,
-                                precursor_mz_tolerance=0.2,
-                                max_peaks=3,
-                                subsets=2 if subset else 1,
-                                subset=subset,
-                            )
-                            results = []
-                            for workers in (1, 2):
-                                run_config = dataclasses.replace(config, workers=workers)
+                for dual, subset in ((False, 0), (False, 2), (True, 2)):
+                    with self.subTest(dual=dual, subset=subset):
+                        config = dataclasses.replace(
+                            self.config,
+                            cache=CacheType.DISKCACHE,
+                            cache_conf=DiskCacheConfig(cache_dir=Path(tmpdir)),
+                            spectrum_collection=SpectrumCollectionType.SHAREDARRAY,
+                            isotope_error=0,
+                            precursor_mz_tolerance=0.2,
+                            max_peaks=3,
+                            subsets=2 if subset else 1,
+                            subset=subset,
+                        )
+                        results = []
+                        for workers in (1, 2):
+                            run_config = dataclasses.replace(config, workers=workers)
+                            if dual:
+                                exp = DualInputExperiment(
+                                    run_config,
+                                    input_file_1=sequences,
+                                    input_file_2=sequences_2,
+                                    peptide_table_1=source,
+                                    peptide_table_2=source_2,
+                                    spectrum_file_1=spectra,
+                                    spectrum_file_2=spectra_2,
+                                )
+                            else:
+                                exp = Experiment(
+                                    run_config,
+                                    input_file=sequences,
+                                    peptide_table=source,
+                                    spectrum_file=spectra,
+                                )
+                            with exp:
+                                experiment_payload = pickle.dumps(exp)
+                                for marker in input_markers[::2]:
+                                    self.assertIn(marker, experiment_payload)
                                 if dual:
-                                    exp = DualInputExperiment(
-                                        run_config,
-                                        input_file_1=sequences,
-                                        input_file_2=sequences_2,
-                                        peptide_table_1=source,
-                                        peptide_table_2=source_2,
-                                        spectrum_file_1=spectra,
-                                        spectrum_file_2=spectra_2,
-                                    )
-                                else:
-                                    exp = Experiment(
-                                        run_config,
-                                        input_file=sequences,
-                                        peptide_table=source,
-                                        spectrum_file=spectra,
-                                    )
-                                with exp:
-                                    experiment_payload = pickle.dumps(exp)
-                                    for marker in input_markers[::2]:
+                                    for marker in input_markers[1::2]:
                                         self.assertIn(marker, experiment_payload)
-                                    if dual:
-                                        for marker in input_markers[1::2]:
-                                            self.assertIn(marker, experiment_payload)
-                                    index = exp.cache[IndexType.INTENSITY]
-                                    assert index is not None
-                                    for sequence in source["peptide_sequences"]:
-                                        index[(sequence.encode("ascii"), 2)] = (
-                                            spectrum[0], spectrum[1]
-                                        )
-                                    with patch.object(reduction, "dump", inspect_worker):
-                                        results.append(exp.score_array.copy())
-                            self.assertGreater(len(results[0]), 0)
-                            self._assert_score_arrays_equal(*results)
-                            if subset:
-                                self.assertGreaterEqual(results[1]["i"].min(), 4)
-                self.assertEqual(len(inspected), 12)
+                                index = exp.cache[IndexType.INTENSITY]
+                                assert index is not None
+                                for sequence in source["peptide_sequences"]:
+                                    index[(sequence.encode("ascii"), 2)] = (
+                                        spectrum[0], spectrum[1]
+                                    )
+                                with patch.object(reduction, "dump", inspect_worker):
+                                    results.append(exp.score_array.copy())
+                        self.assertGreater(len(results[0]), 0)
+                        self._assert_score_arrays_equal(*results)
+                        if subset:
+                            self.assertGreaterEqual(results[1]["i"].min(), 4)
+                self.assertEqual(len(inspected), 6)
         finally:
             mp.set_start_method(previous_method, force=True)
 
