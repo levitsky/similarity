@@ -3,8 +3,12 @@ import numpy as np
 import multiprocessing as mp
 import pandas as pd
 import dataclasses
+import io
+import pickle
 import tempfile
 from collections import Counter
+from multiprocessing import reduction
+from unittest.mock import patch
 from similarity.experiment import (
     SingleInputExperiment as Experiment,
     DualInputExperiment,
@@ -18,7 +22,9 @@ from similarity.utils.config import (
     FragmentationType,
     MzErrorUnit,
     PROTON_MASS,
+    DiskCacheConfig,
 )
+from similarity.utils.abc import IndexType
 from similarity.utils.cache import CacheType
 from similarity.utils.spectrum_collection import SpectrumCollectionType
 from similarity.utils.utils import SingleInputExperimentRunner as ExperimentRunner
@@ -351,6 +357,126 @@ class ExperimentTest(TestBase):
         self.assertTrue(np.array_equal(left["j"], right["j"]))
         self.assertTrue(np.allclose(left["score"], right["score"], atol=1e-6))
 
+    def test_preloaded_experiment_pickle_roundtrip(self):
+        source = pd.DataFrame(
+            {
+                "peptide_sequences": ["PEPTIDE"],
+                "precursor_charges": [2],
+                "irt": [10.0],
+                "m/z": [500.0],
+            }
+        )
+        spectra = np.zeros((1, 2, 3), dtype=np.float32)
+        with Experiment(self.config, ["PEPTIDE"], source, spectra) as exp:
+            with pickle.loads(pickle.dumps(exp)) as restored:
+                np.testing.assert_array_equal(restored.input_file, exp.input_file)
+                pd.testing.assert_frame_equal(restored.peptide_table, source)
+                np.testing.assert_array_equal(restored.spectrum_file, spectra)
+
+    def test_spawn_workers_with_preloaded_inputs(self):
+        source = pd.DataFrame(
+            {
+                "peptide_sequences": [f"PEPTIDE{index}" for index in range(8)],
+                "precursor_charges": [2] * 8,
+                "irt": [10.0] * 8,
+                "m/z": [500.0, 500.1, 510.0, 510.1, 520.0, 520.1, 530.0, 530.1],
+                "input_marker": ["TABLE_INPUT_MARKER_1"] * 8,
+            }
+        )
+        source_2 = source.copy()
+        source_2["input_marker"] = "TABLE_INPUT_MARKER_2"
+        sequences = ["SEQUENCE_INPUT_MARKER_1"] * 20000
+        sequences_2 = ["SEQUENCE_INPUT_MARKER_2"] * 20000
+        spectrum = np.array(
+            [[100.0, 200.0, 300.0], [1.0, 0.5, 0.25]], dtype=np.float32
+        )
+        spectrum_2 = np.array(
+            [[101.0, 201.0, 301.0], [0.9, 0.4, 0.2]], dtype=np.float32
+        )
+        spectra = np.tile(spectrum, (len(source), 1, 1))
+        spectra_2 = np.tile(spectrum_2, (len(source), 1, 1))
+        input_markers = (
+            b"SEQUENCE_INPUT_MARKER_1",
+            b"SEQUENCE_INPUT_MARKER_2",
+            b"TABLE_INPUT_MARKER_1",
+            b"TABLE_INPUT_MARKER_2",
+            spectrum.tobytes(),
+            spectrum_2.tobytes(),
+        )
+        original_dump = reduction.dump
+        inspected = []
+
+        def inspect_worker(obj, file):
+            if not isinstance(obj, GroupingWorker):
+                return original_dump(obj, file)
+            buffer = io.BytesIO()
+            original_dump(obj, buffer)
+            payload = buffer.getvalue()
+            for marker in input_markers:
+                self.assertNotIn(marker, payload)
+            inspected.append(obj.dual_mode)
+            file.write(payload)
+
+        previous_method = mp.get_start_method(allow_none=True)
+        try:
+            mp.set_start_method("spawn", force=True)
+            with tempfile.TemporaryDirectory() as tmpdir:
+                for dual, subset in ((False, 0), (False, 2), (True, 2)):
+                    with self.subTest(dual=dual, subset=subset):
+                        config = dataclasses.replace(
+                            self.config,
+                            cache=CacheType.DISKCACHE,
+                            cache_conf=DiskCacheConfig(cache_dir=Path(tmpdir)),
+                            spectrum_collection=SpectrumCollectionType.SHAREDARRAY,
+                            isotope_error=0,
+                            precursor_mz_tolerance=0.2,
+                            max_peaks=3,
+                            subsets=2 if subset else 1,
+                            subset=subset,
+                        )
+                        results = []
+                        for workers in (1, 2):
+                            run_config = dataclasses.replace(config, workers=workers)
+                            if dual:
+                                exp = DualInputExperiment(
+                                    run_config,
+                                    input_file_1=sequences,
+                                    input_file_2=sequences_2,
+                                    peptide_table_1=source,
+                                    peptide_table_2=source_2,
+                                    spectrum_file_1=spectra,
+                                    spectrum_file_2=spectra_2,
+                                )
+                            else:
+                                exp = Experiment(
+                                    run_config,
+                                    input_file=sequences,
+                                    peptide_table=source,
+                                    spectrum_file=spectra,
+                                )
+                            with exp:
+                                experiment_payload = pickle.dumps(exp)
+                                for marker in input_markers[::2]:
+                                    self.assertIn(marker, experiment_payload)
+                                if dual:
+                                    for marker in input_markers[1::2]:
+                                        self.assertIn(marker, experiment_payload)
+                                index = exp.cache[IndexType.INTENSITY]
+                                assert index is not None
+                                for sequence in source["peptide_sequences"]:
+                                    index[(sequence.encode("ascii"), 2)] = (
+                                        spectrum[0], spectrum[1]
+                                    )
+                                with patch.object(reduction, "dump", inspect_worker):
+                                    results.append(exp.score_array.copy())
+                        self.assertGreater(len(results[0]), 0)
+                        self._assert_score_arrays_equal(*results)
+                        if subset:
+                            self.assertGreaterEqual(results[1]["i"].min(), 4)
+                self.assertEqual(len(inspected), 6)
+        finally:
+            mp.set_start_method(previous_method, force=True)
+
     def test_save_and_load_spectra_file(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             spectra_file = Path(tmpdir) / "spectra.npy"
@@ -367,6 +493,241 @@ class ExperimentTest(TestBase):
                 loaded_scores = exp.score_array.copy()
 
             self._assert_score_arrays_equal(loaded_scores, scores_saved)
+
+    def test_preloaded_peptide_list_matches_file(self):
+        """Pre-loaded peptide containers must behave like the file input."""
+        sequences = [
+            s.strip()
+            for s in Path(self.test_file).read_text().splitlines()
+            if s.strip()
+        ]
+
+        with Experiment(self.config, input_file=self.test_file) as exp_file:
+            peptides_file = exp_file.peptides.copy()
+            scores_file = exp_file.score_array.copy()
+
+        with Experiment(self.config, input_file=list(sequences)) as exp_list:
+            peptides_list = exp_list.peptides.copy()
+            scores_list = exp_list.score_array.copy()
+
+        self.assertEqual(
+            [s.decode("ascii") for s in peptides_list["peptide_sequences"]],
+            [s.decode("ascii") for s in peptides_file["peptide_sequences"]],
+        )
+        self._assert_score_arrays_equal(scores_list, scores_file)
+
+        # duplicates must be deduplicated like np.loadtxt + np.unique do
+        with Experiment(self.config, input_file=sequences + sequences) as exp_dup:
+            self.assertEqual(len(exp_dup.peptides), len(peptides_file))
+            self._assert_score_arrays_equal(exp_dup.score_array.copy(), scores_file)
+
+    def test_preloaded_proforma_list_matches_file(self):
+        """ProForma objects must be accepted and treated as sequences."""
+        from pyteomics import proforma
+
+        sequences = [
+            s.strip()
+            for s in Path(self.test_file).read_text().splitlines()
+            if s.strip()
+        ]
+        proforma_input = [proforma.ProForma.parse(s) for s in sequences]
+
+        with Experiment(self.config, input_file=sequences) as exp_str:
+            peptides_str = exp_str.peptides.copy()
+            scores_str = exp_str.score_array.copy()
+        with Experiment(self.config, input_file=proforma_input) as exp_pro:
+            peptides_pro = exp_pro.peptides.copy()
+            scores_pro = exp_pro.score_array.copy()
+
+        self.assertEqual(
+            [s.decode("ascii") for s in peptides_pro["peptide_sequences"]],
+            [s.decode("ascii") for s in peptides_str["peptide_sequences"]],
+        )
+        self._assert_score_arrays_equal(scores_pro, scores_str)
+
+    def test_preloaded_spectrum_array_matches_file(self):
+        """Pre-loaded spectrum arrays must behave like the spectrum file."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            spectra_file = Path(tmpdir) / "spectra.npy"
+            with Experiment(self.config, input_file=self.test_file) as exp:
+                scores_saved = exp.score_array.copy()
+                exp.predicted_spectra.save(spectra_file)
+
+            spectra_array = np.load(spectra_file)
+            with Experiment(
+                self.config, input_file=self.test_file, spectrum_file=spectra_array
+            ) as exp:
+                self.assertTrue(exp.predicted_spectra.spectra_available.all())
+                loaded_scores = exp.score_array.copy()
+
+            self._assert_score_arrays_equal(loaded_scores, scores_saved)
+
+    def test_cached_collection_rejects_preloaded_spectrum_array(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config = dataclasses.replace(
+                self.config,
+                cache=CacheType.DISKCACHE,
+                cache_conf=DiskCacheConfig(cache_dir=Path(tmpdir)),
+                spectrum_collection=SpectrumCollectionType.CACHED,
+            )
+            spectra = np.zeros((1, 2, config.max_peaks), dtype=np.float32)
+            with Experiment(config, spectrum_file=spectra) as exp:
+                with self.assertRaisesRegex(
+                    ValueError, "Use SharedArraySpectrumCollection instead"
+                ):
+                    exp.predicted_spectra
+
+    def test_preloaded_peptide_table_matches_file(self):
+        """Pre-loaded peptide table DataFrames must behave like table files."""
+        source = pd.DataFrame(
+            {
+                "peptide_sequences": ["PEPTIDE", "ACDEFGHIK"],
+                "precursor_charges": [2, 3],
+                "irt": [10.5, 20.25],
+                "m/z": [500.123, 620.456],
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            peptide_file = Path(tmpdir) / "peptides.tsv"
+            source.to_csv(peptide_file, index=False, sep="\t")
+
+            with Experiment(self.config, peptide_table=peptide_file) as exp_file:
+                peptides_file = exp_file.peptides.copy()
+            with Experiment(self.config, peptide_table=source.copy()) as exp_df:
+                peptides_df = exp_df.peptides.copy()
+
+        for column in ("peptide_sequences", "precursor_charges", "irt", "m/z"):
+            self.assertEqual(
+                peptides_df[column].tolist(),
+                peptides_file[column].tolist(),
+                f"Column {column} differs between DataFrame and file input",
+            )
+        self.assertEqual(list(peptides_df.columns), list(peptides_file.columns))
+
+    def test_preloaded_peptide_table_with_gapped_index(self):
+        """Non-consecutive or non-integer labels must not break downstream indexing."""
+        source = pd.DataFrame(
+            {
+                "peptide_sequences": ["PEPTIDEK", "SAMPLER", "ACDEFGHIK"],
+                "precursor_charges": [2, 2, 2],
+                "irt": [10.0, 20.0, 30.0],
+                "m/z": [500.0, 600.0, 700.0],
+                "collision_energies": 30.0,
+            },
+            index=[0, 2, 5],  # as after row filtering
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            peptide_file = Path(tmpdir) / "peptides.tsv"
+            source.to_csv(peptide_file, index=False, sep="\t")
+
+            with Experiment(self.config, peptide_table=peptide_file) as exp_file:
+                scores_file = exp_file.score_array.copy()
+                peptides_file = exp_file.peptides.copy()
+            with Experiment(self.config, peptide_table=source) as exp_df:
+                scores_df = exp_df.score_array.copy()
+                peptides_df = exp_df.peptides.copy()
+
+        self.assertEqual(
+            peptides_df.index.tolist(), peptides_file.index.tolist()
+        )
+        self.assertEqual(
+            [s.decode("ascii") for s in peptides_df["peptide_sequences"]],
+            [s.decode("ascii") for s in peptides_file["peptide_sequences"]],
+        )
+        self._assert_score_arrays_equal(scores_df, scores_file)
+
+    def test_preloaded_dual_input_matches_files(self):
+        """DualInputExperiment with pre-loaded lists must match file inputs."""
+        seq_1 = [
+            s.strip()
+            for s in Path("tests/test_peptides_1.txt").read_text().splitlines()
+            if s.strip()
+        ]
+        seq_2 = [
+            s.strip()
+            for s in Path("tests/test_peptides_2.txt").read_text().splitlines()
+            if s.strip()
+        ]
+
+        with DualInputExperiment(
+            self.config,
+            input_file_1="tests/test_peptides_1.txt",
+            input_file_2="tests/test_peptides_2.txt",
+        ) as exp_files:
+            peptides_1_files = exp_files.peptides_1.copy()
+            peptides_2_files = exp_files.peptides_2.copy()
+            scores_files = exp_files.score_array.copy()
+
+        with DualInputExperiment(
+            self.config, input_file_1=list(seq_1), input_file_2=list(seq_2)
+        ) as exp_lists:
+            peptides_1_lists = exp_lists.peptides_1.copy()
+            peptides_2_lists = exp_lists.peptides_2.copy()
+            scores_lists = exp_lists.score_array.copy()
+
+        self.assertEqual(
+            [s.decode("ascii") for s in peptides_1_lists["peptide_sequences"]],
+            [s.decode("ascii") for s in peptides_1_files["peptide_sequences"]],
+        )
+        self.assertEqual(
+            [s.decode("ascii") for s in peptides_2_lists["peptide_sequences"]],
+            [s.decode("ascii") for s in peptides_2_files["peptide_sequences"]],
+        )
+        self._assert_score_arrays_equal(scores_lists, scores_files)
+
+    def test_input_validation_errors(self):
+        """Explicit errors for invalid shapes and types."""
+        # strings and Paths are file names, they cannot be DataFrames
+        with self.assertRaises(TypeError):
+            Experiment(self.config, peptide_table=12345)
+        with self.assertRaises(TypeError):
+            Experiment(self.config, spectrum_file=[1, 2, 3])
+        with self.assertRaises(ValueError):
+            Experiment(self.config, spectrum_file=np.zeros((2, 4)))
+        with self.assertRaises(TypeError):
+            Experiment(self.config, input_file=12345)
+        with self.assertRaises(ValueError):
+            Experiment(self.config, input_file=[])
+        with self.assertRaises(ValueError):
+            Experiment(self.config, input_file=["PEPTIDE", ""])
+        with self.assertRaises(ValueError):
+            Experiment(self.config, peptide_table=pd.DataFrame())
+        with self.assertRaises(ValueError):
+            DualInputExperiment(self.config, input_file_1=["PEPTIDE"], input_file_2=[])
+        with self.assertRaises(ValueError):
+            DualInputExperiment(
+                self.config, peptide_table_1=pd.DataFrame(), peptide_table_2=None
+            )
+
+    def test_debug_messages_log_argument_shapes(self):
+        """Argument shapes are logged at debug level during construction."""
+        events = []
+
+        class CaptureHandler(logging.Handler):
+            def emit(self, record):
+                events.append(self.format(record))
+
+        handler = CaptureHandler()
+        logger = logging.getLogger("similarity.utils.utils")
+        old_level = logger.level
+        logger.addHandler(handler)
+        logger.setLevel(logging.DEBUG)
+        try:
+            Experiment(
+                self.config,
+                input_file=["PEPTIDEK", "SAMPLER"],
+                peptide_table=pd.DataFrame({"m/z": [1.0, 2.0, 3.0]}),
+                spectrum_file=np.zeros((4, 2, 5)),
+            )
+        finally:
+            logger.removeHandler(handler)
+            logger.setLevel(old_level)
+
+        joined = "\n".join(events)
+        self.assertIn("input_file: shape (2,)", joined)
+        self.assertIn("peptide_table: shape (3, 1)", joined)
+        self.assertIn("spectrum_file: shape (4, 2, 5)", joined)
+        self.assertIn("columns ['m/z']", joined)
 
     def test_subset_scores_match_with_loaded_full_spectra(self):
         subsets = 3
