@@ -74,7 +74,6 @@ class SingleInputExperiment(Experiment):
         peptide_table: "PeptideTableInput | None" = None,
         spectrum_file: "SpectrumInput | None" = None,
     ):
-        super().__init__(config)
         self.input_file = _normalize_peptide_input(input_file, "input_file")
         self.peptide_table = _normalize_peptide_table(peptide_table, "peptide_table")
         self.spectrum_file = _normalize_spectrum_array(spectrum_file, "spectrum_file")
@@ -83,6 +82,7 @@ class SingleInputExperiment(Experiment):
             peptide_table=self.peptide_table,
             spectrum_file=self.spectrum_file,
         )
+        super().__init__(config)
 
     def __reduce__(self) -> tuple:
         return self.__class__, (
@@ -115,7 +115,6 @@ class DualInputExperiment(Experiment):
         spectrum_file_1: "SpectrumInput | None" = None,
         spectrum_file_2: "SpectrumInput | None" = None,
     ):
-        super().__init__(config)
         self.input_file_1 = _normalize_peptide_input(input_file_1, "input_file_1")
         self.input_file_2 = _normalize_peptide_input(input_file_2, "input_file_2")
         self.peptide_table_1 = _normalize_peptide_table(peptide_table_1, "peptide_table_1")
@@ -130,6 +129,7 @@ class DualInputExperiment(Experiment):
             spectrum_file_1=self.spectrum_file_1,
             spectrum_file_2=self.spectrum_file_2,
         )
+        super().__init__(config)
 
     def __reduce__(self) -> tuple:
         return self.__class__, (
