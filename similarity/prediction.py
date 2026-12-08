@@ -253,6 +253,10 @@ class MzIrtDataFrame(Fixture):
             fname = str(fpath)
         else:
             df = fpath.reset_index(drop=True)
+            if "m/z" in df.columns and not df["m/z"].is_monotonic_increasing:
+                raise ValueError(
+                    "In-memory peptide table must be sorted by m/z in ascending order"
+                )
             fname = f"in-memory DataFrame with shape {df.shape}"
         required_columns = {"peptide_sequences", "precursor_charges", "irt", "m/z"}
         if experiment.config.model_ccs is not None:
