@@ -563,6 +563,21 @@ class ExperimentTest(TestBase):
 
             self._assert_score_arrays_equal(loaded_scores, scores_saved)
 
+    def test_cached_collection_rejects_preloaded_spectrum_array(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config = dataclasses.replace(
+                self.config,
+                cache=CacheType.DISKCACHE,
+                cache_conf=DiskCacheConfig(cache_dir=Path(tmpdir)),
+                spectrum_collection=SpectrumCollectionType.CACHED,
+            )
+            spectra = np.zeros((1, 2, config.max_peaks), dtype=np.float32)
+            with Experiment(config, spectrum_file=spectra) as exp:
+                with self.assertRaisesRegex(
+                    ValueError, "Use SharedArraySpectrumCollection instead"
+                ):
+                    exp.predicted_spectra
+
     def test_preloaded_peptide_table_matches_file(self):
         """Pre-loaded peptide table DataFrames must behave like table files."""
         source = pd.DataFrame(

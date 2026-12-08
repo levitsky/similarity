@@ -2,6 +2,7 @@ from typing import TYPE_CHECKING
 import logging
 import numpy as np
 import pandas as pd
+from pathlib import Path
 
 from ..abc import SpectrumCollection, IndexType
 
@@ -22,6 +23,11 @@ class CachedSpectrumCollection(SpectrumCollection):
     batch_factor: int = 10
 
     def __init__(self, experiment: "Experiment", suffix: str = ""):
+        spectrum_file = getattr(experiment, "spectrum_file" + suffix, None)
+        if spectrum_file is not None and not isinstance(spectrum_file, (str, Path)):
+            raise ValueError(f"Can't instantiate CachedSpectrumCollection with preloaded data. "
+                             f"Expected a string or Path, got {type(spectrum_file)}. "
+                             f"Use SharedArraySpectrumCollection instead.")
         super().__init__(experiment, suffix)
         index = experiment.cache[IndexType.INTENSITY]
         if index is None:

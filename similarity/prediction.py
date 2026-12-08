@@ -7,7 +7,7 @@ from multiprocessing.shared_memory import SharedMemory
 from koinapy import Koina
 from ._match_peaks import merge_close_peaks_sorted
 from .utils.abc import Fixture, IndexType
-from .utils.config import PROTON_MASS, MassAnalyzerType
+from .utils.config import PROTON_MASS
 from .utils.cache.common import SpectrumCache
 from pyteomics import cmass, auxiliary as aux, proforma, parser
 import logging
