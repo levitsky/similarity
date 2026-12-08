@@ -64,8 +64,8 @@ class CachedSpectrumCollection(SpectrumCollection):
 
     def _index_key(self, key: int) -> tuple[bytes, int]:
         df = self.peptides
-        peptide = df.loc[key, "peptide_sequences"]
-        charge = df.loc[key, "precursor_charges"]
+        peptide = df["peptide_sequences"].iloc[key]
+        charge = df["precursor_charges"].iloc[key]
         return peptide, charge  # type: ignore
 
     def __getitem__(

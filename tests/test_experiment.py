@@ -3,8 +3,12 @@ import numpy as np
 import multiprocessing as mp
 import pandas as pd
 import dataclasses
+import io
+import pickle
 import tempfile
 from collections import Counter
+from multiprocessing import reduction
+from unittest.mock import patch
 from similarity.experiment import (
     SingleInputExperiment as Experiment,
     DualInputExperiment,
@@ -18,7 +22,9 @@ from similarity.utils.config import (
     FragmentationType,
     MzErrorUnit,
     PROTON_MASS,
+    DiskCacheConfig,
 )
+from similarity.utils.abc import IndexType
 from similarity.utils.cache import CacheType
 from similarity.utils.spectrum_collection import SpectrumCollectionType
 from similarity.utils.utils import SingleInputExperimentRunner as ExperimentRunner
@@ -350,6 +356,127 @@ class ExperimentTest(TestBase):
         self.assertTrue(np.array_equal(left["i"], right["i"]))
         self.assertTrue(np.array_equal(left["j"], right["j"]))
         self.assertTrue(np.allclose(left["score"], right["score"], atol=1e-6))
+
+    def test_preloaded_experiment_pickle_roundtrip(self):
+        source = pd.DataFrame(
+            {
+                "peptide_sequences": ["PEPTIDE"],
+                "precursor_charges": [2],
+                "irt": [10.0],
+                "m/z": [500.0],
+            }
+        )
+        spectra = np.zeros((1, 2, 3), dtype=np.float32)
+        with Experiment(self.config, ["PEPTIDE"], source, spectra) as exp:
+            with pickle.loads(pickle.dumps(exp)) as restored:
+                np.testing.assert_array_equal(restored.input_file, exp.input_file)
+                pd.testing.assert_frame_equal(restored.peptide_table, source)
+                np.testing.assert_array_equal(restored.spectrum_file, spectra)
+
+    def test_spawn_workers_with_preloaded_inputs(self):
+        source = pd.DataFrame(
+            {
+                "peptide_sequences": [f"PEPTIDE{index}" for index in range(8)],
+                "precursor_charges": [2] * 8,
+                "irt": [10.0] * 8,
+                "m/z": [500.0, 500.1, 510.0, 510.1, 520.0, 520.1, 530.0, 530.1],
+                "input_marker": ["TABLE_INPUT_MARKER_1"] * 8,
+            }
+        )
+        source_2 = source.copy()
+        source_2["input_marker"] = "TABLE_INPUT_MARKER_2"
+        sequences = ["SEQUENCE_INPUT_MARKER_1"] * 20000
+        sequences_2 = ["SEQUENCE_INPUT_MARKER_2"] * 20000
+        spectrum = np.array(
+            [[100.0, 200.0, 300.0], [1.0, 0.5, 0.25]], dtype=np.float32
+        )
+        spectrum_2 = np.array(
+            [[101.0, 201.0, 301.0], [0.9, 0.4, 0.2]], dtype=np.float32
+        )
+        spectra = np.tile(spectrum, (len(source), 1, 1))
+        spectra_2 = np.tile(spectrum_2, (len(source), 1, 1))
+        input_markers = (
+            b"SEQUENCE_INPUT_MARKER_1",
+            b"SEQUENCE_INPUT_MARKER_2",
+            b"TABLE_INPUT_MARKER_1",
+            b"TABLE_INPUT_MARKER_2",
+            spectrum.tobytes(),
+            spectrum_2.tobytes(),
+        )
+        original_dump = reduction.dump
+        inspected = []
+
+        def inspect_worker(obj, file):
+            if not isinstance(obj, GroupingWorker):
+                return original_dump(obj, file)
+            buffer = io.BytesIO()
+            original_dump(obj, buffer)
+            payload = buffer.getvalue()
+            for marker in input_markers:
+                self.assertNotIn(marker, payload)
+            inspected.append(obj.dual_mode)
+            file.write(payload)
+
+        previous_method = mp.get_start_method(allow_none=True)
+        try:
+            mp.set_start_method("spawn", force=True)
+            with tempfile.TemporaryDirectory() as tmpdir:
+                for collection in SpectrumCollectionType:
+                    for dual, subset in ((False, 0), (False, 2), (True, 2)):
+                        with self.subTest(collection=collection, dual=dual, subset=subset):
+                            config = dataclasses.replace(
+                                self.config,
+                                cache=CacheType.DISKCACHE,
+                                cache_conf=DiskCacheConfig(cache_dir=Path(tmpdir)),
+                                spectrum_collection=collection,
+                                isotope_error=0,
+                                precursor_mz_tolerance=0.2,
+                                max_peaks=3,
+                                subsets=2 if subset else 1,
+                                subset=subset,
+                            )
+                            results = []
+                            for workers in (1, 2):
+                                run_config = dataclasses.replace(config, workers=workers)
+                                if dual:
+                                    exp = DualInputExperiment(
+                                        run_config,
+                                        input_file_1=sequences,
+                                        input_file_2=sequences_2,
+                                        peptide_table_1=source,
+                                        peptide_table_2=source_2,
+                                        spectrum_file_1=spectra,
+                                        spectrum_file_2=spectra_2,
+                                    )
+                                else:
+                                    exp = Experiment(
+                                        run_config,
+                                        input_file=sequences,
+                                        peptide_table=source,
+                                        spectrum_file=spectra,
+                                    )
+                                with exp:
+                                    experiment_payload = pickle.dumps(exp)
+                                    for marker in input_markers[::2]:
+                                        self.assertIn(marker, experiment_payload)
+                                    if dual:
+                                        for marker in input_markers[1::2]:
+                                            self.assertIn(marker, experiment_payload)
+                                    index = exp.cache[IndexType.INTENSITY]
+                                    assert index is not None
+                                    for sequence in source["peptide_sequences"]:
+                                        index[(sequence.encode("ascii"), 2)] = (
+                                            spectrum[0], spectrum[1]
+                                        )
+                                    with patch.object(reduction, "dump", inspect_worker):
+                                        results.append(exp.score_array.copy())
+                            self.assertGreater(len(results[0]), 0)
+                            self._assert_score_arrays_equal(*results)
+                            if subset:
+                                self.assertGreaterEqual(results[1]["i"].min(), 4)
+                self.assertEqual(len(inspected), 12)
+        finally:
+            mp.set_start_method(previous_method, force=True)
 
     def test_save_and_load_spectra_file(self):
         with tempfile.TemporaryDirectory() as tmpdir:

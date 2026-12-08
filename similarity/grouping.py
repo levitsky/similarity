@@ -1,5 +1,5 @@
 import math
-from typing import Iterable, TYPE_CHECKING, cast
+from typing import Iterable, NamedTuple, TYPE_CHECKING, cast
 from scipy.spatial import KDTree
 import numpy as np
 import logging
@@ -9,6 +9,7 @@ import time
 from .utils.abc import Fixture
 from .utils.utils import ExperimentWorker
 from .utils.config import PROTON_MASS, MzErrorUnit
+from .utils.spectrum_collection.cached import CachedSpectrumCollection
 from ._match_peaks import match_peaks_sorted, similarity_score as c_similarity_score
 
 if TYPE_CHECKING:
@@ -23,6 +24,10 @@ if TYPE_CHECKING:
     from multiprocessing.shared_memory import SharedMemory
 
 logger = logging.getLogger(__name__)
+
+
+class _CachedSpectrumSpec(NamedTuple):
+    suffix: str
 
 
 class GroupingWorker(ExperimentWorker):
@@ -261,6 +266,23 @@ class GroupingWorker(ExperimentWorker):
 
     def run(self) -> None:
         logger.debug("Worker started with PID %d", self.pid)
+        worker_experiment = None
+        if isinstance(self.spectra_1, _CachedSpectrumSpec) or isinstance(
+            self.spectra_2, _CachedSpectrumSpec
+        ):
+            from .experiment import Experiment
+
+            worker_experiment = Experiment(self.config)
+            if isinstance(self.spectra_1, _CachedSpectrumSpec):
+                self.spectra_1 = CachedSpectrumCollection(
+                    worker_experiment, self.spectra_1.suffix
+                )
+                if not self.dual_mode:
+                    self.spectra_2 = self.spectra_1
+            if isinstance(self.spectra_2, _CachedSpectrumSpec):
+                self.spectra_2 = CachedSpectrumCollection(
+                    worker_experiment, self.spectra_2.suffix
+                )
         self.mzrt_1 = np.ndarray(
             shape=self.shape_1,
             dtype=np.float32,
@@ -351,9 +373,17 @@ class GroupingWorker(ExperimentWorker):
         if self.shared_memory_2 is not self.shared_memory_1:
             for shm in self.shared_memory_2.values():
                 shm.close()
-        self.spectra_1.worker_close()
-        if self.spectra_2 is not self.spectra_1:
-            self.spectra_2.worker_close()
+        for spectra in {
+            id(self.spectra_1): self.spectra_1,
+            id(self.spectra_2): self.spectra_2,
+        }.values():
+            if (
+                not isinstance(spectra, CachedSpectrumCollection)
+                or worker_experiment is None
+            ):
+                spectra.worker_close()
+        if worker_experiment is not None:
+            worker_experiment._cleanup()
         logger.debug("Worker with PID %d finished", self.pid)
 
 
@@ -482,6 +512,17 @@ class SpectrumGrouping(Fixture):
             spectra_2 = exp.predicted_spectra_2
 
         if experiment.config.workers > 1:
+            worker_spectra_1 = (
+                _CachedSpectrumSpec(spectra_1.suffix)
+                if isinstance(spectra_1, CachedSpectrumCollection)
+                else spectra_1
+            )
+            if spectra_1 is spectra_2:
+                worker_spectra_2 = worker_spectra_1
+            elif isinstance(spectra_2, CachedSpectrumCollection):
+                worker_spectra_2 = _CachedSpectrumSpec(spectra_2.suffix)
+            else:
+                worker_spectra_2 = spectra_2
             logger.info(
                 "Grouping with %d workers...",
                 experiment.config.workers,
@@ -501,8 +542,8 @@ class SpectrumGrouping(Fixture):
                     seq_dtype_1=seq_dtype_1,
                     seq_dtype_2=seq_dtype_2,
                     trees=trees,
-                    spectra_1=spectra_1,
-                    spectra_2=spectra_2,
+                    spectra_1=worker_spectra_1,
+                    spectra_2=worker_spectra_2,
                     peptide_index_start_1=int(peptides_1.index[0]),
                     peptide_index_start_2=int(peptides_2.index[0]),
                     scaling_factors=factors,
